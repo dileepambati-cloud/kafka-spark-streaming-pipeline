@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt ruff
+      - name: Lint
+        run: ruff check .
+      - name: Unit tests
+        run: python -m pytest -v -rfs --tb=short -m "not kafka"
+
+  kafka:
+    # real broker: topics created, simulator -> Kafka -> consumer, keys stay on one partition
+    runs-on: ubuntu-latest
+    needs: test
+    services:
+      kafka:
+        image: apache/kafka:3.8.0
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+    env:
+      KAFKA_BOOTSTRAP: localhost:9092
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Kafka tests
+        run: |
+          set -o pipefail
+          python -m pytest -v -rfs --tb=short -m kafka | tee kafka.out
+          if grep -q "SKIPPED" kafka.out; then echo "Kafka tests were skipped"; exit 1; fi
+      - name: Producer smoke run
+        run: python scripts/produce.py --minutes 5 --patients 10
