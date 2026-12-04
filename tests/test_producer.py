@@ -87,6 +87,7 @@ def test_dry_run_cli(capsys):
 def test_round_trip_through_kafka():
     """Runs only when a broker is available (CI service container or docker compose)."""
     import os
+    import time
     import uuid
     bootstrap = os.getenv("KAFKA_BOOTSTRAP")
     if not bootstrap:
@@ -103,11 +104,10 @@ def test_round_trip_through_kafka():
     c = Consumer({"bootstrap.servers": bootstrap, "group.id": topic, "auto.offset.reset": "earliest"})
     c.subscribe([topic])
     got, partitions = [], {}
-    for _ in range(60):
+    deadline = time.monotonic() + 30          # the first polls return nothing while the group joins
+    while len(got) < stats.delivered and time.monotonic() < deadline:
         m = c.poll(1.0)
         if m is None or m.error():
-            if len(got) >= stats.delivered:
-                break
             continue
         got.append(json.loads(m.value()))
         partitions.setdefault(m.key().decode(), set()).add(m.partition())
