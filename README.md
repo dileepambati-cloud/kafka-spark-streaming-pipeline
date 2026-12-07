@@ -50,6 +50,51 @@ so the simulator is too:
 About 10% of patients deteriorate over ~30 minutes (heart rate and resp rate up, SpO2 and BP
 down), which is what the alert rules will catch.
 
+## Streaming ingest (Spark)
+
+`src/vitals_stream/ingest.py` - Kafka -> two Delta tables, each with its own checkpoint.
+
+```
+vitals.raw ──> from_json (all-string schema) ──> checks ──┬── bad ──> dead_letter   raw message + reason + partition/offset
+                                                          │
+                                                          └── good ─> watermark 15 min on event_time
+                                                                      dropDuplicatesWithinWatermark(reading_id)
+                                                                      ──> readings
+```
+
+| Check | Dead-letter reason |
+|---|---|
+| not valid JSON (truncated) | `unparseable` |
+| no reading / patient / device id | `missing_ids` |
+| vital not one of the five | `unknown_vital` |
+| value isn't a number (`"--"`) | `value_not_numeric` |
+| event_time can't be parsed | `bad_event_time` |
+
+Nothing is dropped silently: every message ends up in `readings` or `dead_letter`, except device
+resends (same `reading_id`), which is the point.
+
+**Why a 15-minute watermark.** Monitors can flush readings up to 10 minutes late. The watermark
+has to be longer than that, or Spark would throw those readings away as too late. It also bounds
+how long Spark keeps reading_ids in state for deduplication - a resend arriving within 15 minutes
+is caught, even if it lands in a later micro-batch or after a restart. Readings later than that
+are dropped; that's the trade-off for state that doesn't grow forever. State is kept in RocksDB.
+
+**Restarts.** Kafka offsets and dedupe state live in the checkpoint, so stopping and starting the
+job continues from the last committed micro-batch - nothing skipped, nothing written twice.
+
+```bash
+python scripts/run_stream.py                 # Kafka -> ./data/tables, runs until Ctrl+C
+python scripts/run_stream.py --once          # process what's in Kafka now, then stop
+python scripts/produce.py --minutes 5 --dry-run > sample/a.jsonl
+python scripts/run_stream.py --source files --path sample/ --once     # replay files, no Kafka
+```
+
+The tests run the real streaming job over JSON-lines files (same shape as the Kafka source) with
+`availableNow` triggers, one run per batch, and check: every message accounted for, each
+dead-letter reason, resends dropped even when they arrive in a later run, a rerun adds nothing,
+a restart only reads new data, and a reading 8 minutes late is kept while one 40 minutes late is
+dropped by the watermark.
+
 ## Run it
 
 ```bash
@@ -74,7 +119,8 @@ python -m pytest -m "not kafka"                       # no broker needed
 KAFKA_BOOTSTRAP=localhost:9092 python -m pytest -m kafka
 ```
 
-CI runs the unit tests, then a second job against a real Kafka broker (service container):
+CI runs the unit and Spark streaming tests (Java 17; the job fails if any Spark test is skipped),
+then a second job against a real Kafka broker (service container):
 round trip through a fresh topic, every patient's messages on exactly one partition, and a
 5-minute producer run.
 
@@ -82,7 +128,7 @@ round trip through a fresh topic, every patient's messages on exactly one partit
 
 - [x] Device simulator with late / out-of-order / duplicate / bad messages
 - [x] Kafka producer (idempotent, keyed by patient), docker compose, CI with a real broker
-- [ ] Spark consumer: parse, validate, dead-letter bad messages, dedupe with watermark
+- [x] Spark consumer: parse, validate, dead-letter bad messages, dedupe with watermark
 - [ ] Windowed aggregations (1-min tumbling, 5-min sliding) with a watermark for late data
 - [ ] Alert rules -> Delta + `vitals.alerts` topic; checkpoint restart test
 - [ ] End-to-end run in CI: Kafka -> Spark -> Delta
