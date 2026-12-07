@@ -11,6 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4          # Spark
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -19,8 +23,12 @@ jobs:
         run: pip install -r requirements.txt ruff
       - name: Lint
         run: ruff check .
-      - name: Unit tests
-        run: python -m pytest -v -rfs --tb=short -m "not kafka"
+      - name: Unit + Spark streaming tests
+        run: |
+          set -o pipefail
+          python -m pytest -v -rfs --tb=short -m "not kafka" | tee pytest.out
+          # Spark tests skip when pyspark/Java is missing - in CI that would hide real failures
+          if grep -q "SKIPPED" pytest.out; then echo "tests were skipped"; exit 1; fi
 
   kafka:
     # real broker: topics created, simulator -> Kafka -> consumer, keys stay on one partition
