@@ -95,6 +95,31 @@ dead-letter reason, resends dropped even when they arrive in a later run, a reru
 a restart only reads new data, and a reading 8 minutes late is kept while one 40 minutes late is
 dropped by the watermark.
 
+## Windows (Spark)
+
+`src/vitals_stream/windows.py` - a second streaming stage that reads the `readings` Delta table.
+
+| Table | Window | Per | Columns |
+|---|---|---|---|
+| `vitals_1min` | 1 min tumbling | patient, unit, vital | readings, avg / min / max / stddev, late_readings |
+| `vitals_5min` | 5 min, sliding every 1 min | patient, unit, vital | same - each reading counts in five windows, which smooths the trend |
+
+Both use the same 15-minute watermark on `event_time` and **append** output mode: a window is written
+once, after the watermark passes its end, and never changes afterwards. A reading that arrives
+7 minutes late still lands in its own minute because that window hasn't been closed yet;
+`late_readings` counts how many in each window took over a minute to arrive (a flaky monitor shows
+up here). The price of final results is delay - a window appears about 15 minutes after it ends.
+Alerts don't wait for that; they come straight off `readings` (next stage).
+
+Reading from Delta rather than Kafka gives the window stage its own checkpoint: it can be stopped,
+changed and rebuilt without touching ingest.
+
+Tests (same file-replay approach as ingest) check every 1-minute window against a hand count,
+16 full sliding windows of 20 readings each with the right min / max / average, that no window
+newer than the watermark is ever written, that a 7-minute-late reading lands in its own window and
+is counted as late, that a rerun adds nothing, and that a messy simulated feed (duplicates, bad
+messages) gives exactly the counts a plain-Python tally of unique readings does.
+
 ## Run it
 
 ```bash
@@ -129,7 +154,7 @@ round trip through a fresh topic, every patient's messages on exactly one partit
 - [x] Device simulator with late / out-of-order / duplicate / bad messages
 - [x] Kafka producer (idempotent, keyed by patient), docker compose, CI with a real broker
 - [x] Spark consumer: parse, validate, dead-letter bad messages, dedupe with watermark
-- [ ] Windowed aggregations (1-min tumbling, 5-min sliding) with a watermark for late data
+- [x] Windowed aggregations (1-min tumbling, 5-min sliding) with a watermark for late data
 - [ ] Alert rules -> Delta + `vitals.alerts` topic; checkpoint restart test
 - [ ] End-to-end run in CI: Kafka -> Spark -> Delta
 
