@@ -114,3 +114,11 @@ def test_round_trip_through_kafka():
     c.close()
     assert len(got) == stats.delivered
     assert all(len(p) == 1 for p in partitions.values())      # one patient -> one partition
+
+
+def test_alert_line_format():
+    from watch_alerts import fmt
+    line = fmt({"severity": "critical", "event_time": "2026-12-01 09:14:30", "patient_id": "P00004",
+                "unit": "TELEMETRY", "vital": "spo2", "value": "88.0", "direction": "low",
+                "threshold": "90.0"})
+    assert line == "!! 2026-12-01 09:14:30  P00004 (TELEMETRY)  spo2 88.0  below 90.0  [critical]"
