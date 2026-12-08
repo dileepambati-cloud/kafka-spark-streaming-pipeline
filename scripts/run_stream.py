@@ -8,17 +8,32 @@ Run the streaming job.
     python scripts/run_stream.py --once        # process what's in Kafka now, then stop
     python scripts/run_stream.py --source files --path sample/   # replay JSON-lines files, no Kafka
 
-Output goes to ./data/tables/<name> (Delta) with checkpoints in ./data/checkpoints/<name>.
+Output goes to ./data/tables/<name> (Delta) with checkpoints in ./data/checkpoints/<name>:
+readings, dead_letter, vitals_1min, vitals_5min.
 Stop it any time - the next start continues from the last committed micro-batch.
 """
 import argparse
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from vitals_stream.ingest import Locations, read_files, read_kafka, run_until_done, start_ingest  # noqa: E402
 from vitals_stream.spark import get_spark  # noqa: E402
+from vitals_stream.windows import start_windows  # noqa: E402
+
+TABLES = ("readings", "dead_letter", "vitals_1min", "vitals_5min")
+
+
+def wait_for_table(spark, path, queries, timeout=300):
+    """The window stage streams from the readings table, which ingest creates on its first batch."""
+    from delta.tables import DeltaTable
+    deadline = time.monotonic() + timeout
+    while not DeltaTable.isDeltaTable(spark, path):
+        if time.monotonic() > deadline or any(q.exception() for q in queries):
+            raise SystemExit(f"{path} never appeared - is anything arriving on the topic?")
+        time.sleep(2)
 
 
 def main(argv=None):
@@ -42,13 +57,21 @@ def main(argv=None):
 
     loc = Locations(args.out)
     queries = start_ingest(raw, loc, available_now=args.once, every=args.every)
-    print(f"running {', '.join(q.name for q in queries)} -> {loc.root}/tables", file=sys.stderr)
     try:
+        if args.once:
+            run_until_done(queries)                       # ingest first, then windows over what it wrote
+            from delta.tables import DeltaTable
+            has_readings = DeltaTable.isDeltaTable(spark, loc.table("readings"))
+            queries = start_windows(spark, loc, available_now=True) if has_readings else []
+        else:
+            wait_for_table(spark, loc.table("readings"), queries)
+            queries += start_windows(spark, loc)
+        print(f"running {', '.join(q.name for q in queries)} -> {loc.root}/tables", file=sys.stderr)
         run_until_done(queries)
     except KeyboardInterrupt:
         for q in queries:
             q.stop()
-    for name in ("readings", "dead_letter"):
+    for name in TABLES:
         try:
             n = spark.read.format("delta").load(loc.table(name)).count()
             print(f"{name}: {n} rows", file=sys.stderr)
