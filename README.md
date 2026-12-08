@@ -120,6 +120,44 @@ newer than the watermark is ever written, that a 7-minute-late reading lands in 
 is counted as late, that a rerun adds nothing, and that a messy simulated feed (duplicates, bad
 messages) gives exactly the counts a plain-Python tally of unique readings does.
 
+## Alerts (Spark)
+
+`src/vitals_stream/alerts.py` - a third stage, also streaming from `readings`, so alerts fire as
+soon as a reading arrives instead of waiting for windows to close.
+
+| Vital | Warning | Critical |
+|---|---|---|
+| heart_rate | > 110 or < 50 | > 130 or < 40 |
+| spo2 | < 93 | < 90 |
+| resp_rate | > 24 | > 28 or < 8 |
+| systolic_bp | < 95 or > 180 | < 85 or > 200 |
+| temp_c | > 38.3 or < 35.5 | > 39.5 |
+
+**No alert storms.** A deteriorating patient breaks a threshold on every reading - every 15 seconds.
+One alert is raised for the first breach of each patient + vital + severity in each 5-minute bucket
+(`dropDuplicatesWithinWatermark`). Severity is part of the key, so a warning that turns critical
+raises a new alert immediately.
+
+**Exactly once into Delta, at-least-once into Kafka.** Alerts are written in `foreachBatch`: first to
+the `alerts` Delta table, then to the `vitals.alerts` topic. If the job dies mid-batch, Spark replays
+that batch on restart. The Delta write carries `txnAppId` + `txnVersion` (the batch id), so Delta
+recognises a batch it already committed and skips it. Kafka can't do that, so a replay may re-send
+an alert; `alert_id` is a hash of patient, vital, severity and bucket, so the same breach always has
+the same id and consumers drop repeats (`scripts/watch_alerts.py` does).
+
+```bash
+python scripts/watch_alerts.py           # live alert feed from Kafka
+```
+```
+!! 2026-12-01 09:14:30  P00004 (TELEMETRY)  spo2 88.0  below 90.0  [critical]
+```
+
+Tests cover each threshold (and that a value exactly on a critical line is only a warning), 40
+identical critical readings giving 2 alerts not 40, warning -> critical escalation inside one bucket,
+the deterministic `alert_id`, a simulated ward where only the one deteriorating patient alerts, and a
+**crash test**: the job is killed after writing a batch to Delta but before Spark commits it; after
+restart the same batch id is replayed and the alert count doesn't change.
+
 ## Run it
 
 ```bash
@@ -155,7 +193,7 @@ round trip through a fresh topic, every patient's messages on exactly one partit
 - [x] Kafka producer (idempotent, keyed by patient), docker compose, CI with a real broker
 - [x] Spark consumer: parse, validate, dead-letter bad messages, dedupe with watermark
 - [x] Windowed aggregations (1-min tumbling, 5-min sliding) with a watermark for late data
-- [ ] Alert rules -> Delta + `vitals.alerts` topic; checkpoint restart test
+- [x] Alert rules -> Delta + `vitals.alerts` topic; checkpoint restart test
 - [ ] End-to-end run in CI: Kafka -> Spark -> Delta
 
 ## License
