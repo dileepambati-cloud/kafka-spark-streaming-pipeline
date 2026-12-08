@@ -9,7 +9,8 @@ Run the streaming job.
     python scripts/run_stream.py --source files --path sample/   # replay JSON-lines files, no Kafka
 
 Output goes to ./data/tables/<name> (Delta) with checkpoints in ./data/checkpoints/<name>:
-readings, dead_letter, vitals_1min, vitals_5min.
+readings, dead_letter, vitals_1min, vitals_5min, alerts. Reading from Kafka, alerts are also
+published to the vitals.alerts topic (watch them with scripts/watch_alerts.py).
 Stop it any time - the next start continues from the last committed micro-batch.
 """
 import argparse
@@ -19,11 +20,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from vitals_stream.alerts import start_alerts  # noqa: E402
 from vitals_stream.ingest import Locations, read_files, read_kafka, run_until_done, start_ingest  # noqa: E402
 from vitals_stream.spark import get_spark  # noqa: E402
 from vitals_stream.windows import start_windows  # noqa: E402
 
-TABLES = ("readings", "dead_letter", "vitals_1min", "vitals_5min")
+TABLES = ("readings", "dead_letter", "vitals_1min", "vitals_5min", "alerts")
 
 
 def wait_for_table(spark, path, queries, timeout=300):
@@ -45,6 +47,8 @@ def main(argv=None):
     ap.add_argument("--out", default="data")
     ap.add_argument("--once", action="store_true", help="process what's available, then stop")
     ap.add_argument("--every", default="10 seconds", help="micro-batch interval when running continuously")
+    ap.add_argument("--alerts-topic", default="vitals.alerts")
+    ap.add_argument("--no-publish", action="store_true", help="write alerts to Delta only, not Kafka")
     args = ap.parse_args(argv)
 
     spark = get_spark("vitals-stream", with_kafka=args.source == "kafka")
@@ -56,16 +60,23 @@ def main(argv=None):
         raw = read_files(spark, args.path)
 
     loc = Locations(args.out)
+    publish_to = None if (args.no_publish or args.source != "kafka") else args.bootstrap
+
+    def downstream(available_now):
+        return (start_windows(spark, loc, available_now=available_now)
+                + start_alerts(spark, loc, bootstrap=publish_to, topic=args.alerts_topic,
+                               available_now=available_now))
+
     queries = start_ingest(raw, loc, available_now=args.once, every=args.every)
     try:
         if args.once:
             run_until_done(queries)                       # ingest first, then windows over what it wrote
             from delta.tables import DeltaTable
             has_readings = DeltaTable.isDeltaTable(spark, loc.table("readings"))
-            queries = start_windows(spark, loc, available_now=True) if has_readings else []
+            queries = downstream(available_now=True) if has_readings else []
         else:
             wait_for_table(spark, loc.table("readings"), queries)
-            queries += start_windows(spark, loc)
+            queries += downstream(available_now=False)
         print(f"running {', '.join(q.name for q in queries)} -> {loc.root}/tables", file=sys.stderr)
         run_until_done(queries)
     except KeyboardInterrupt:
