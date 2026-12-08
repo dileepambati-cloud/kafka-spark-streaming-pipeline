@@ -3,18 +3,11 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from conftest import make_msg
 from vitals_stream.simulator import Problems, Simulator
 
-pyspark = pytest.importorskip("pyspark")
+pytest.importorskip("pyspark")
 pytest.importorskip("delta")
-
-
-@pytest.fixture(scope="module")
-def spark(tmp_path_factory):
-    from vitals_stream.spark import get_spark
-    s = get_spark("ingest-tests", warehouse_dir=str(tmp_path_factory.mktemp("wh")))
-    yield s
-    s.stop()
 
 
 @pytest.fixture
@@ -57,15 +50,6 @@ def expected(messages):
     return ids, bad
 
 
-def msg(reading_id, event_time, value=80.0, vital="heart_rate", patient="P00001"):
-    t = event_time.isoformat(timespec="milliseconds")
-    return (patient, json.dumps({
-        "reading_id": reading_id, "device_id": "MON-ICU-001", "patient_id": patient, "unit": "ICU",
-        "vital": vital, "value": value, "event_time": t, "sent_time": t}))
-
-
-
-
 def test_every_message_is_accounted_for(spark, run):
     sim = Simulator(patients=5, seed=3)
     messages = sim.run(10) + sim.flush()
@@ -93,7 +77,7 @@ def test_dead_letter_keeps_raw_and_reason(spark, run):
 
 def test_other_bad_messages(spark, run):
     t = datetime(2026, 12, 1, 8, 0)
-    good = msg("a", t)
+    good = make_msg("a", t)
     no_id = ("P00001", json.loads(good[1]) | {"reading_id": None})
     unknown = ("P00001", json.loads(good[1]) | {"reading_id": "b", "vital": "glucose"})
     bad_time = ("P00001", json.loads(good[1]) | {"reading_id": "c", "event_time": "yesterday"})
@@ -133,17 +117,17 @@ def test_restart_picks_up_only_new_data(spark, run):
 
 def test_resend_in_a_later_batch_is_dropped(spark, run):
     t = datetime(2026, 12, 1, 8, 0)
-    loc = run([msg("r1", t), msg("r2", t + timedelta(seconds=15))])
-    loc = run([msg("r1", t), msg("r3", t + timedelta(seconds=30))])   # r1 resent after the restart
+    loc = run([make_msg("r1", t), make_msg("r2", t + timedelta(seconds=15))])
+    loc = run([make_msg("r1", t), make_msg("r3", t + timedelta(seconds=30))])   # r1 resent after the restart
     ids = sorted(r.reading_id for r in table(spark, loc, "readings").collect())
     assert ids == ["r1", "r2", "r3"]
 
 
 def test_late_reading_inside_watermark_is_kept_outside_is_dropped(spark, run):
     t = datetime(2026, 12, 1, 9, 0)
-    loc = run([msg("now", t)])                                       # watermark -> 08:45
-    loc = run([msg("late_8m", t - timedelta(minutes=8)),             # inside 15 min: kept
-               msg("late_40m", t - timedelta(minutes=40)),           # older than watermark: dropped
-               msg("next", t + timedelta(seconds=15))])
+    loc = run([make_msg("now", t)])                                       # watermark -> 08:45
+    loc = run([make_msg("late_8m", t - timedelta(minutes=8)),             # inside 15 min: kept
+               make_msg("late_40m", t - timedelta(minutes=40)),           # older than watermark: dropped
+               make_msg("next", t + timedelta(seconds=15))])
     ids = sorted(r.reading_id for r in table(spark, loc, "readings").collect())
     assert ids == ["late_8m", "next", "now"]
