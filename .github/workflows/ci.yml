@@ -53,15 +53,27 @@ jobs:
       KAFKA_BOOTSTRAP: localhost:9092
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
+      - name: Cache Spark's Maven jars (Delta, Kafka connector)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ivy2
+          key: ivy-kafka-${{ hashFiles('requirements.txt', 'src/vitals_stream/spark.py') }}
       - run: pip install -r requirements.txt
-      - name: Kafka tests
+      - name: Kafka + end-to-end tests (producer -> Kafka -> Spark -> Delta -> Kafka)
         run: |
           set -o pipefail
           python -m pytest -v -rfs --tb=short -m kafka | tee kafka.out
           if grep -q "SKIPPED" kafka.out; then echo "Kafka tests were skipped"; exit 1; fi
-      - name: Producer smoke run
-        run: python scripts/produce.py --minutes 5 --patients 10
+      - name: Demo run - the commands from the README
+        run: |
+          python scripts/produce.py --minutes 30 --patients 10
+          python scripts/run_stream.py --once
+          python scripts/run_stream.py --once        # second pass closes windows the first one left open
