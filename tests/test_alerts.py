@@ -140,3 +140,19 @@ def test_restart_continues_with_new_data(pipeline):
     feed(series("heart_rate", [150] * 4, start=T + timedelta(minutes=6), prefix="later"))
     feed([])
     assert sorted(r.bucket_start for r in alerts().collect()) == [T, T + timedelta(minutes=5)]
+
+
+def test_kafka_message_keeps_field_names(spark):
+    """The JSON sent to vitals.alerts must use the column names consumers read (alert_id, ...)."""
+    import json
+
+    from vitals_stream.alerts import ALERT_COLUMNS, alert_messages
+    row = {c: None for c in ALERT_COLUMNS} | {"alert_id": "abc", "patient_id": "P00001", "value": 141.0}
+    df = spark.createDataFrame([row], "alert_id string, patient_id string, unit string, vital string, "
+                               "severity string, direction string, threshold double, value double, "
+                               "event_time timestamp, bucket_start timestamp, reading_id string, "
+                               "raised_at timestamp")
+    msg = alert_messages(df).first()
+    assert msg.key == "P00001"
+    assert json.loads(msg.value)["alert_id"] == "abc"
+    assert set(json.loads(msg.value)) <= set(ALERT_COLUMNS)
