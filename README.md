@@ -13,6 +13,25 @@ stopped.
 
 > All data is simulated - `src/vitals_stream/simulator.py`. No real patient data.
 
+## Quick start
+
+Three terminals:
+
+```bash
+# 1 - Kafka
+docker compose up -d
+
+# 2 - the streaming job (ingest, windows, alerts); Ctrl+C to stop, rerun to resume
+python scripts/run_stream.py
+
+# 3 - monitors sending readings at 10x real time, and the live alert feed
+python scripts/produce.py --minutes 60 --realtime --speed 10 &
+python scripts/watch_alerts.py
+```
+
+Tables land in `./data/tables/` (Delta): `readings`, `dead_letter`, `vitals_1min`, `vitals_5min`,
+`alerts`. Kafka UI at http://localhost:8080 shows both topics.
+
 ## Architecture
 
 ```
@@ -179,13 +198,52 @@ Device resends are a separate issue - those are real duplicates in the data, han
 
 ```bash
 python -m pytest -m "not kafka"                       # no broker needed
-KAFKA_BOOTSTRAP=localhost:9092 python -m pytest -m kafka
+KAFKA_BOOTSTRAP=localhost:9092 python -m pytest -m kafka     # round trip + full end-to-end
 ```
 
 CI runs the unit and Spark streaming tests (Java 17; the job fails if any Spark test is skipped),
-then a second job against a real Kafka broker (service container):
-round trip through a fresh topic, every patient's messages on exactly one partition, and a
-5-minute producer run.
+then a second job against a real Kafka broker (service container) - see *End to end in CI* below:
+round trip through a fresh topic with every patient's messages on exactly one partition, and the
+full pipeline run.
+
+## End to end in CI
+
+The `kafka` CI job starts a real broker and runs `tests/test_end_to_end.py`:
+
+1. the simulator sends 40 minutes for 6 patients (one deteriorating) through the idempotent producer
+   into a fresh 3-partition topic
+2. Spark reads it with the Kafka source and runs ingest -> windows -> alerts, three times (the last two
+   with a reading two hours later, to move the watermark past every window)
+3. checks: every message is in `readings` exactly once or in `dead_letter`; Kafka partition/offset are
+   kept and each patient sits on one partition; every patient x vital has its 40 one-minute windows;
+   alerts exist only for the deteriorating patient and the `alert_id`s on the `vitals.alerts` topic are
+   exactly the ones in the Delta table; a further pass with nothing new changes no table.
+
+The job then runs the README commands themselves (`produce.py`, `run_stream.py --once` twice), so the
+documented way of running it can't silently break.
+
+## Project layout
+
+```
+src/vitals_stream/
+  events.py       message schema, vitals, normal ranges
+  simulator.py    bedside monitors with late / duplicate / bad messages, deteriorating patients
+  producer.py     idempotent Kafka producer, topic setup
+  spark.py        Spark session (Delta, RocksDB state, Kafka connector)
+  ingest.py       stage 1: parse, validate, dead-letter, dedupe   -> readings, dead_letter
+  windows.py      stage 2: 1-min / 5-min windows                    -> vitals_1min, vitals_5min
+  alerts.py       stage 3: thresholds, storm control                -> alerts (+ vitals.alerts topic)
+scripts/          produce.py, run_stream.py, watch_alerts.py
+tests/            unit, Spark streaming (file replay), Kafka + end-to-end
+```
+
+## What I'd add for production
+
+- Schema registry (Avro/Protobuf) instead of JSON, so a device firmware change can't break parsing
+- Thresholds per patient / unit from a table (a COPD patient's normal SpO2 is lower), not constants
+- Run on Databricks or EMR with the checkpoint and tables on cloud storage; Kafka on MSK / Confluent
+- Metrics from `StreamingQueryListener` (input rate, batch duration, state size, watermark lag) into
+  the monitoring stack, with an alert when the pipeline itself falls behind
 
 ## Roadmap
 
@@ -194,7 +252,7 @@ round trip through a fresh topic, every patient's messages on exactly one partit
 - [x] Spark consumer: parse, validate, dead-letter bad messages, dedupe with watermark
 - [x] Windowed aggregations (1-min tumbling, 5-min sliding) with a watermark for late data
 - [x] Alert rules -> Delta + `vitals.alerts` topic; checkpoint restart test
-- [ ] End-to-end run in CI: Kafka -> Spark -> Delta
+- [x] End-to-end run in CI: Kafka -> Spark -> Delta -> Kafka
 
 ## License
 
