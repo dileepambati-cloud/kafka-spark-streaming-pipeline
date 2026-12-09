@@ -76,11 +76,16 @@ def breaches(readings: DataFrame, watermark=WATERMARK) -> DataFrame:
     )
 
 
+def alert_messages(df: DataFrame) -> DataFrame:
+    """key = patient (a patient's alerts stay in order on one partition), value = alert as JSON."""
+    return df.select(
+        F.col("patient_id").alias("key"),
+        # alias each field: a bare cast would rename it to "CAST(alert_id AS STRING)"
+        F.to_json(F.struct(*[F.col(c).cast("string").alias(c) for c in ALERT_COLUMNS])).alias("value"))
+
+
 def publish(df: DataFrame, bootstrap: str, topic="vitals.alerts"):
-    """Alert as JSON, keyed by patient so a patient's alerts stay in order."""
-    (df.select(F.col("patient_id").alias("key"),
-               F.to_json(F.struct(*[F.col(c).cast("string") for c in ALERT_COLUMNS])).alias("value"))
-     .write.format("kafka")
+    (alert_messages(df).write.format("kafka")
      .option("kafka.bootstrap.servers", bootstrap)
      .option("topic", topic)
      .save())
